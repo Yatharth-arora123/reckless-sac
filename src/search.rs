@@ -2,6 +2,7 @@ use std::sync::atomic::Ordering;
 
 use crate::{
     evaluation::correct_eval,
+    lookup::king_attacks,
     movepick::{MovePicker, Stage},
     stack::Stack,
     thread::{PlyArray, RootMove, Status, ThreadData},
@@ -782,6 +783,9 @@ fn search<NODE: NodeType>(
 
         let is_quiet = mv.is_quiet();
         let is_direct_check = td.board.is_direct_check(mv);
+        let sac_level = td.shared.sacrifice_level.load(Ordering::Relaxed);
+        let opp_king = td.board.king_square(!stm);
+        let is_king_attack = sac_level > 0 && (king_attacks(opp_king) | opp_king.to_bb()).contains(mv.to());
 
         let history = if is_quiet {
             td.quiet_history.get(td.board.all_threats(), stm, mv) + td.conthist(ply, 1, mv) + td.conthist(ply, 2, mv)
@@ -794,6 +798,7 @@ fn search<NODE: NodeType>(
             // Late Move Pruning (LMP)
             if !in_check
                 && !is_direct_check
+                && !is_king_attack
                 && is_quiet
                 && !is_win(beta)
                 && move_count >= (2818 + 78 * improvement / 16 + 1351 * depth * depth + 74 * history / 1024) / 1024
@@ -810,7 +815,7 @@ fn search<NODE: NodeType>(
                 + 555 * correction_value.abs() / 1024
                 - 127;
 
-            if !in_check && !is_direct_check && is_quiet && depth < 14 && futility_value <= alpha {
+            if !in_check && !is_direct_check && !is_king_attack && is_quiet && depth < 14 && futility_value <= alpha {
                 if !is_decisive(best_score) && best_score < futility_value {
                     best_score = futility_value;
                 }
@@ -819,10 +824,11 @@ fn search<NODE: NodeType>(
             }
 
             // Bad Noisy Futility Pruning (BNFP)
-            let noisy_futility_value = eval + 84 * depth + 82 * history / 1024 + 24;
+            let noisy_futility_value = eval + 84 * depth + 82 * history / 1024 + 24 + 3 * sac_level;
 
             if !in_check
                 && !is_direct_check
+                && !is_king_attack
                 && depth < 11
                 && move_picker.stage() == Stage::BadNoisy
                 && noisy_futility_value <= alpha
@@ -834,16 +840,20 @@ fn search<NODE: NodeType>(
             }
 
             // History Pruning (HP)
-            if !in_check && is_quiet && depth < 5 && history < -948 * depth {
+            if !in_check && !is_king_attack && is_quiet && depth < 5 && history < -948 * depth {
                 continue;
             }
 
             // Static Exchange Evaluation Pruning (SEE Pruning)
-            let threshold = if is_quiet {
+            let mut threshold = if is_quiet {
                 (-12 * depth * depth + 56 * depth - 27 * history / 1024 + 27).min(0)
             } else {
                 (-7 * depth * depth - 36 * depth - 39 * history / 1024 + 14).min(0)
             };
+
+            if sac_level > 0 && (is_direct_check || is_king_attack || !is_quiet) {
+                threshold -= sac_level * 3;
+            }
 
             if !in_check && !td.board.see(mv, threshold) {
                 continue;
@@ -898,6 +908,15 @@ fn search<NODE: NodeType>(
 
             if td.board.in_check() {
                 reduction -= 955;
+            }
+
+            if sac_level > 0 {
+                if is_direct_check || is_king_attack {
+                    reduction -= 700 * sac_level / 100;
+                }
+                if !is_quiet {
+                    reduction -= 350 * sac_level / 100;
+                }
             }
 
             if td.cutoff_count[ply + 1] > 2 {
@@ -1006,6 +1025,20 @@ fn search<NODE: NodeType>(
 
         if td.shared.status.get() == Status::STOPPED {
             return Score::ZERO;
+        }
+
+        if NODE::ROOT && sac_level > 0 && !is_decisive(score) && score > -180 {
+            let is_sac = !td.board.see(mv, -50);
+            let mut root_bonus = 0;
+            if is_sac {
+                root_bonus += 125 * sac_level / 100;
+            }
+            if is_direct_check || is_king_attack {
+                root_bonus += if is_sac { 75 } else { 35 } * sac_level / 100;
+            }
+            if root_bonus > 0 {
+                score = (score + root_bonus).min(Score::TB_WIN_IN_MAX - 1);
+            }
         }
 
         if NODE::ROOT {

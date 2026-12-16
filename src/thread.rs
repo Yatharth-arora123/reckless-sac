@@ -2,7 +2,7 @@ use std::{
     ops::{Index, IndexMut},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -161,6 +161,7 @@ pub struct SharedContext {
     pub stop_probing_tb: AtomicBool,
     pub root_in_tb: AtomicBool,
     pub soft_stop_votes: AtomicUsize,
+    pub sacrifice_level: AtomicI32,
     pub best_stats: [AtomicU32; MAX_MOVES],
     pub history: Arc<NumaReplicated<SharedCorrectionHistory>>,
     pub parameters: Arc<NumaReplicated<ParametersHandle>>,
@@ -179,6 +180,7 @@ impl Default for SharedContext {
             stop_probing_tb: AtomicBool::new(false),
             root_in_tb: AtomicBool::new(false),
             soft_stop_votes: AtomicUsize::new(0),
+            sacrifice_level: AtomicI32::new(100),
             best_stats: [const { AtomicU32::new(0) }; MAX_MOVES],
             history: NumaReplicated::new(numa_context.clone()),
             parameters: NumaReplicated::new(numa_context.clone()),
