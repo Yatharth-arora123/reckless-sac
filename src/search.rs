@@ -783,7 +783,7 @@ fn search<NODE: NodeType>(
 
         let is_quiet = mv.is_quiet();
         let is_direct_check = td.board.is_direct_check(mv);
-        let sac_level = td.shared.sacrifice_level.load(Ordering::Relaxed);
+        let sac_level = td.shared.sacrifice_level.load(Ordering::Acquire).clamp(0, 100);
         let opp_king = td.board.king_square(!stm);
         let is_king_attack = sac_level > 0 && (king_attacks(opp_king) | opp_king.to_bb()).contains(mv.to());
 

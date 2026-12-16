@@ -309,16 +309,25 @@ fn set_option(threads: &mut ThreadPool, settings: &mut Settings, shared: &Arc<Sh
             println!("info string Hash cleared");
         }
         ["name", "Hash", "value", v] => {
-            shared.tt.resize(threads.len(), v.parse().unwrap());
-            println!("info string set Hash to {v} MB");
+            if let Ok(mb) = v.parse::<usize>() {
+                shared.tt.resize(threads.len(), mb.max(1));
+                println!("info string set Hash to {} MB", mb.max(1));
+            } else {
+                eprintln!("Invalid Hash value: '{v}'");
+            }
         }
         ["name", "Threads", "value", v] => {
-            threads.set_count(v.parse().unwrap_or(1));
+            let count = v.parse::<usize>().unwrap_or(1).max(1);
+            threads.set_count(count);
             println!("info string set Threads to {}", threads.len());
         }
         ["name", "MoveOverhead", "value", v] => {
-            settings.move_overhead = v.parse().unwrap();
-            println!("info string set MoveOverhead to {v} ms");
+            if let Ok(ms) = v.parse::<u64>() {
+                settings.move_overhead = ms;
+                println!("info string set MoveOverhead to {ms} ms");
+            } else {
+                eprintln!("Invalid MoveOverhead value: '{v}'");
+            }
         }
         #[cfg(feature = "syzygy")]
         ["name", "SyzygyPath", "value", v] => match crate::tb::initialize(v) {
@@ -330,12 +339,12 @@ fn set_option(threads: &mut ThreadPool, settings: &mut Settings, shared: &Arc<Sh
             println!("info string set UCI_Chess960 to {v}");
         }
         ["name", "MultiPV", "value", v] => {
-            settings.multi_pv = v.parse().unwrap_or_default();
-            println!("info string set MultiPV to {v}");
+            settings.multi_pv = v.parse::<usize>().unwrap_or(1).max(1);
+            println!("info string set MultiPV to {}", settings.multi_pv);
         }
         ["name", "SacrificeLevel", "value", v] => {
             let level = v.parse::<i32>().unwrap_or(100).clamp(0, 100);
-            shared.sacrifice_level.store(level, std::sync::atomic::Ordering::Relaxed);
+            shared.sacrifice_level.store(level, std::sync::atomic::Ordering::Release);
             println!("info string set SacrificeLevel to {level}");
         }
         #[cfg(feature = "spsa")]

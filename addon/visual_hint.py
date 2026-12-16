@@ -1,6 +1,9 @@
+import atexit
 import ctypes
 from ctypes import wintypes
+import logging
 import math
+import os
 import queue
 import threading
 import time
@@ -13,9 +16,38 @@ import numpy as np
 import onnxruntime as ort
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
-MODEL_PATH = r"D:\Chess\tools\ChessPilot\chess_detection.onnx"
-ENGINE_PATH = r"D:\Chess\reckless-sac.exe"
-SYZYGY_PATH = r"D:\Chess\syzygy345"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+LOG_PATH = os.path.join(BASE_DIR, "visual_hint.log")
+
+logging.basicConfig(
+    filename=LOG_PATH,
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+
+
+def _resolve_path(*candidates: str) -> str:
+    for p in candidates:
+        if os.path.exists(p):
+            return p
+    return candidates[-1]
+
+
+MODEL_PATH = _resolve_path(
+    os.path.join(BASE_DIR, "chess_detection.onnx"),
+    os.path.join(BASE_DIR, "assets", "chess_detection.onnx"),
+    r"D:\Chess\tools\ChessPilot\chess_detection.onnx",
+)
+ENGINE_PATH = _resolve_path(
+    os.path.join(BASE_DIR, "reckless-sac.exe"),
+    os.path.join(os.path.dirname(BASE_DIR), "reckless-sac.exe"),
+    r"D:\Chess\reckless-sac.exe",
+)
+SYZYGY_PATH = _resolve_path(
+    os.path.join(BASE_DIR, "syzygy345"),
+    os.path.join(os.path.dirname(BASE_DIR), "syzygy345"),
+    r"D:\Chess\syzygy345",
+)
 
 START_BOARD_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
 
@@ -47,11 +79,22 @@ except Exception:
     except Exception:
         pass
 
+# Cached fonts (loaded once instead of every frame)
+try:
+    FONT_BOLD_13 = ImageFont.truetype("segoeuib.ttf", 13)
+    FONT_REG_12 = ImageFont.truetype("segoeui.ttf", 12)
+except Exception:
+    FONT_BOLD_13 = ImageFont.load_default()
+    FONT_REG_12 = FONT_BOLD_13
 
 # --- Win32 per-pixel alpha layered window helpers ---
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
-dwmapi = ctypes.windll.dwmapi
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
 
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
@@ -101,23 +144,54 @@ class BITMAPINFOHEADER(ctypes.Structure):
 
 
 class LayeredOverlay:
-    """Click-through per-pixel alpha overlay using UpdateLayeredWindow."""
+    """Click-through per-pixel alpha overlay using a persistent DIB section."""
 
-    def __init__(self, width: int, height: int):
-        self.width = width
-        self.height = height
+    def __init__(self, x: int, y: int, width: int, height: int):
+        self.x = x
+        self.y = y
+        self.width = max(1, width)
+        self.height = max(1, height)
         ex_style = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE
         self.hwnd = user32.CreateWindowExW(
             ex_style, "Static", "RecklessOverlay", WS_POPUP,
-            0, 0, width, height, 0, 0, 0, None
+            self.x, self.y, self.width, self.height, 0, 0, 0, None
         )
         user32.ShowWindow(self.hwnd, SW_SHOWNOACTIVATE)
 
+        self.hdc_screen = user32.GetDC(0)
+        self.hdc_mem = gdi32.CreateCompatibleDC(self.hdc_screen)
+
+        bmi = BITMAPINFOHEADER()
+        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        bmi.biWidth = self.width
+        bmi.biHeight = -self.height
+        bmi.biPlanes = 1
+        bmi.biBitCount = 32
+        bmi.biCompression = BI_RGB
+
+        self.bits_ptr = ctypes.c_void_p()
+        self.hbmp = gdi32.CreateDIBSection(
+            self.hdc_mem, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(self.bits_ptr), None, 0
+        )
+        self.old_bmp = gdi32.SelectObject(self.hdc_mem, self.hbmp)
+        self.buf_size = self.width * self.height * 4
+        self.pt_dst = POINT(self.x, self.y)
+        self.pt_src = POINT(0, 0)
+        self.sz = SIZE(self.width, self.height)
+        self.blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
+
     def clear(self):
-        img = Image.new("RGBA", (self.width, self.height), (0, 0, 0, 0))
-        self.update(img)
+        if not self.hwnd or not self.bits_ptr:
+            return
+        ctypes.memset(self.bits_ptr, 0, self.buf_size)
+        user32.UpdateLayeredWindow(
+            self.hwnd, self.hdc_screen, ctypes.byref(self.pt_dst), ctypes.byref(self.sz),
+            self.hdc_mem, ctypes.byref(self.pt_src), 0, ctypes.byref(self.blend), ULW_ALPHA
+        )
 
     def update(self, img: Image.Image):
+        if not self.hwnd or not self.bits_ptr:
+            return
         if img.size != (self.width, self.height):
             img = img.resize((self.width, self.height), Image.BILINEAR)
 
@@ -130,38 +204,23 @@ class LayeredOverlay:
         premul[:, :, 3] = alpha[:, :, 0].astype(np.uint8)
         raw_bytes = premul.tobytes()
 
-        hdc_screen = user32.GetDC(0)
-        hdc_mem = gdi32.CreateCompatibleDC(hdc_screen)
-
-        bmi = BITMAPINFOHEADER()
-        bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.biWidth = self.width
-        bmi.biHeight = -self.height
-        bmi.biPlanes = 1
-        bmi.biBitCount = 32
-        bmi.biCompression = BI_RGB
-
-        bits_ptr = ctypes.c_void_p()
-        hbmp = gdi32.CreateDIBSection(hdc_mem, ctypes.byref(bmi), DIB_RGB_COLORS, ctypes.byref(bits_ptr), None, 0)
-        old_bmp = gdi32.SelectObject(hdc_mem, hbmp)
-        ctypes.memmove(bits_ptr, raw_bytes, len(raw_bytes))
-
-        pt_dst = POINT(0, 0)
-        pt_src = POINT(0, 0)
-        sz = SIZE(self.width, self.height)
-        blend = BLENDFUNCTION(AC_SRC_OVER, 0, 255, AC_SRC_ALPHA)
-
+        ctypes.memmove(self.bits_ptr, raw_bytes, self.buf_size)
         user32.UpdateLayeredWindow(
-            self.hwnd, hdc_screen, ctypes.byref(pt_dst), ctypes.byref(sz),
-            hdc_mem, ctypes.byref(pt_src), 0, ctypes.byref(blend), ULW_ALPHA
+            self.hwnd, self.hdc_screen, ctypes.byref(self.pt_dst), ctypes.byref(self.sz),
+            self.hdc_mem, ctypes.byref(self.pt_src), 0, ctypes.byref(self.blend), ULW_ALPHA
         )
 
-        gdi32.SelectObject(hdc_mem, old_bmp)
-        gdi32.DeleteObject(hbmp)
-        gdi32.DeleteDC(hdc_mem)
-        user32.ReleaseDC(0, hdc_screen)
-
     def destroy(self):
+        if self.hdc_mem:
+            if self.old_bmp:
+                gdi32.SelectObject(self.hdc_mem, self.old_bmp)
+            if self.hbmp:
+                gdi32.DeleteObject(self.hbmp)
+            gdi32.DeleteDC(self.hdc_mem)
+            self.hdc_mem = None
+        if self.hdc_screen:
+            user32.ReleaseDC(0, self.hdc_screen)
+            self.hdc_screen = None
         if self.hwnd:
             user32.DestroyWindow(self.hwnd)
             self.hwnd = None
@@ -228,11 +287,9 @@ def draw_chess_arrow_overlay(
         badge_bg = (78, 122, 28, 255)
         badge_txt = "★"
 
-    # Crisp square highlights + subtle inner border
     d.rectangle([fx1, fy1, fx2, fy2], fill=sq_from_rgba, outline=sq_from_ring, width=2 * ss)
     d.rectangle([tx1, ty1, tx2, ty2], fill=sq_to_rgba, outline=sq_to_ring, width=2 * ss)
 
-    # Smooth vector arrow with exterior-only dark halo (never muddies translucent arrow fill)
     dx, dy = tx - fx, ty - fy
     dist = math.hypot(dx, dy)
     if dist > 1.0:
@@ -286,7 +343,6 @@ def draw_chess_arrow_overlay(
         hd = ImageDraw.Draw(halo_layer, "RGBA")
         hd.polygon(halo_poly, fill=arrow_outline)
         hd.ellipse([sx - halo_sr, sy - halo_sr, sx + halo_sr, sy + halo_sr], fill=arrow_outline)
-        # Cut out exact arrow interior so halo stays strictly outside
         hd.polygon(poly, fill=(0, 0, 0, 0))
         hd.ellipse([sx - shaft_r, sy - shaft_r, sx + shaft_r, sy + shaft_r], fill=(0, 0, 0, 0))
         hi = Image.alpha_composite(hi, halo_layer)
@@ -295,18 +351,10 @@ def draw_chess_arrow_overlay(
         d.polygon(poly, fill=arrow_rgba)
         d.ellipse([sx - shaft_r, sy - shaft_r, sx + shaft_r, sy + shaft_r], fill=arrow_rgba)
 
-    # Draw the floating pill container & badge at 3x supersampling for razor-sharp rounded corners
-    try:
-        font_b_1x = ImageFont.truetype("segoeuib.ttf", 13)
-        font_r_1x = ImageFont.truetype("segoeui.ttf", 12)
-    except Exception:
-        font_b_1x = ImageFont.load_default()
-        font_r_1x = font_b_1x
-
     tmp_draw = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
-    tb_b = tmp_draw.textbbox((0, 0), badge_txt, font=font_b_1x, anchor="mm")
-    tb_m = tmp_draw.textbbox((0, 0), san_text, font=font_b_1x, anchor="ls")
-    tb_e = tmp_draw.textbbox((0, 0), eval_text, font=font_r_1x, anchor="ls")
+    tb_b = tmp_draw.textbbox((0, 0), badge_txt, font=FONT_BOLD_13, anchor="mm")
+    tb_m = tmp_draw.textbbox((0, 0), san_text, font=FONT_BOLD_13, anchor="ls")
+    tb_e = tmp_draw.textbbox((0, 0), eval_text, font=FONT_REG_12, anchor="ls")
 
     bw_pill_1x = max(22, (tb_b[2] - tb_b[0]) + 12)
     mw_1x = tb_m[2] - tb_m[0]
@@ -323,7 +371,6 @@ def draw_chess_arrow_overlay(
     if by1 - ph_1x - 8 < 0:
         py0_1x = int(by1 - ry1) + 8
 
-    # Pill shadow + container + badge in 3x coords
     px0, py0, pw, ph = px0_1x * ss, py0_1x * ss, pw_1x * ss, ph_1x * ss
     bw_pill = bw_pill_1x * ss
     d.rounded_rectangle(
@@ -345,21 +392,18 @@ def draw_chess_arrow_overlay(
         fill=badge_bg,
     )
 
-    # Downsample 3x -> 1x with LANCZOS for silky-smooth shapes & pill corners
     lo = hi.resize((rw, rh), Image.LANCZOS)
-
-    # Draw crisp 1x text centered by true ink bounds on a shared baseline
     d1 = ImageDraw.Draw(lo, "RGBA")
     cy = py0_1x + ph_1x / 2.0
     badge_cx = px0_1x + 4 + bw_pill_1x / 2.0
     badge_cy = cy - (tb_b[1] + tb_b[3]) / 2.0
-    d1.text((badge_cx, badge_cy), badge_txt, font=font_b_1x, fill=(255, 255, 255, 255), anchor="mm")
+    d1.text((badge_cx, badge_cy), badge_txt, font=FONT_BOLD_13, fill=(255, 255, 255, 255), anchor="mm")
 
     base_y = cy - (tb_m[1] + tb_m[3]) / 2.0
     san_x = px0_1x + 4 + bw_pill_1x + gap
     eval_x = san_x + mw_1x + gap
-    d1.text((san_x, base_y), san_text, font=font_b_1x, fill=(240, 237, 230, 255), anchor="ls")
-    d1.text((eval_x, base_y), eval_text, font=font_r_1x, fill=(217, 164, 65, 255), anchor="ls")
+    d1.text((san_x, base_y), san_text, font=FONT_BOLD_13, fill=(240, 237, 230, 255), anchor="ls")
+    d1.text((eval_x, base_y), eval_text, font=FONT_REG_12, fill=(217, 164, 65, 255), anchor="ls")
 
     full = Image.new("RGBA", (screen_w, screen_h), (0, 0, 0, 0))
     full.paste(lo, (rx1, ry1))
@@ -370,7 +414,7 @@ def letterbox_640(img: Image.Image):
     w, h = img.size
     scale = min(640.0 / w, 640.0 / h)
     nw, nh = int(round(w * scale)), int(round(h * scale))
-    resized = img.resize((nw, nh), Image.BILINEAR)
+    resized = img.resize((nw, nh), Image.BICUBIC)
     canvas = Image.new("RGB", (640, 640), (114, 114, 114))
     pad_x = (640 - nw) // 2
     pad_y = (640 - nh) // 2
@@ -380,7 +424,7 @@ def letterbox_640(img: Image.Image):
     return arr, scale, pad_x, pad_y
 
 
-def detect_board_grid(sess, img: Image.Image, side_mode: str):
+def detect_board_grid(sess, img: Image.Image, side_mode: str, last_flipped: bool | None):
     inp, scale, pad_x, pad_y = letterbox_640(img)
     out = sess.run(None, {"images": inp})[0][0]
 
@@ -389,7 +433,7 @@ def detect_board_grid(sess, img: Image.Image, side_mode: str):
     for det in out:
         x1, y1, x2, y2, conf, cls_id = det
         cls_id = int(round(cls_id))
-        if conf < 0.35:
+        if conf < 0.30:
             continue
         ox1 = (x1 - pad_x) / scale
         oy1 = (y1 - pad_y) / scale
@@ -401,14 +445,14 @@ def detect_board_grid(sess, img: Image.Image, side_mode: str):
             pieces.append((conf, cls_id, (ox1 + ox2) / 2.0, (oy1 + oy2) / 2.0))
 
     if not boards:
-        return None, None, None
+        return None, None, last_flipped
 
     boards.sort(reverse=True)
     _, bx1, by1, bx2, by2 = boards[0]
     bw = bx2 - bx1
     bh = by2 - by1
     if bw < 100 or bh < 100:
-        return None, None, None
+        return None, None, last_flipped
 
     grid = [[("", 0.0) for _ in range(8)] for _ in range(8)]
     for conf, cls_id, cx, cy in pieces:
@@ -423,6 +467,8 @@ def detect_board_grid(sess, img: Image.Image, side_mode: str):
         black_rows = [r for r in range(8) for c in range(8) if grid[r][c][0] == "p"]
         if white_rows and black_rows:
             flipped = (sum(white_rows) / len(white_rows)) < (sum(black_rows) / len(black_rows))
+        elif last_flipped is not None:
+            flipped = last_flipped
         else:
             wk = [r for r in range(8) for c in range(8) if grid[r][c][0] == "K"]
             bk = [r for r in range(8) for c in range(8) if grid[r][c][0] == "k"]
@@ -453,7 +499,7 @@ def detect_board_grid(sess, img: Image.Image, side_mode: str):
         fen_rows.append(row_str)
 
     board_fen = "/".join(fen_rows)
-    if "K" not in board_fen or "k" not in board_fen:
+    if board_fen.count("K") != 1 or board_fen.count("k") != 1:
         return (bx1, by1, bx2, by2), None, flipped
 
     return (bx1, by1, bx2, by2), board_fen, flipped
@@ -474,23 +520,33 @@ def infer_castling(board: chess.Board) -> str:
     return rights or "-"
 
 
-def infer_next_turn(prev_board_fen: str | None, new_board_fen: str, prev_turn: chess.Color) -> chess.Color | None:
+def advance_board_state(prev_board: chess.Board | None, new_board_fen: str) -> chess.Board | None:
+    """Try 1-ply (and 2-ply) legal moves from prev_board preserving ep_square and castling."""
     if new_board_fen == START_BOARD_FEN:
-        return chess.WHITE
-    if prev_board_fen is None:
+        return chess.Board()
+    if prev_board is None:
         return None
 
-    for candidate_turn in (prev_turn, not prev_turn):
-        b = chess.Board()
-        b.set_board_fen(prev_board_fen)
-        b.turn = candidate_turn
-        b.set_castling_fen(infer_castling(b))
+    # 1-ply check (try expected turn first, then opposite)
+    for try_turn in (prev_board.turn, not prev_board.turn):
+        b = prev_board.copy(stack=False)
+        b.turn = try_turn
         for mv in b.legal_moves:
             b.push(mv)
-            res = b.board_fen()
+            if b.board_fen() == new_board_fen:
+                return b
             b.pop()
-            if res == new_board_fen:
-                return not candidate_turn
+
+    # 2-ply check (in case player + opponent moved within one frame cycle)
+    b = prev_board.copy(stack=False)
+    for mv1 in list(b.legal_moves):
+        b.push(mv1)
+        for mv2 in b.legal_moves:
+            b.push(mv2)
+            if b.board_fen() == new_board_fen:
+                return b
+            b.pop()
+        b.pop()
     return None
 
 
@@ -517,6 +573,7 @@ class ModernSlider(tk.Canvas):
         self.value = initial
         self.fill_color = fill_color
         self.command = command
+        self._last_redraw_t = 0.0
         self.bind("<Configure>", lambda _e: self._redraw())
         self.bind("<Button-1>", self._on_mouse)
         self.bind("<B1-Motion>", self._on_mouse)
@@ -552,7 +609,10 @@ class ModernSlider(tk.Canvas):
         snapped = max(self.from_, min(self.to, snapped))
         if abs(snapped - self.value) > 1e-6:
             self.value = snapped
-            self._redraw()
+            now = time.monotonic()
+            if now - self._last_redraw_t >= 0.016 or str(event.type) == "ButtonPress":
+                self._redraw()
+                self._last_redraw_t = now
             if self.command:
                 self.command(self.value)
 
@@ -585,29 +645,30 @@ class VisualHintApp:
         self.root.geometry("+24+24")
         self.root.configure(bg=BORDER_SUBTLE)
 
-        self.side_var = tk.StringVar(value="White")
+        self.state_lock = threading.Lock()
+        self.side_mode = "White"
         self.sac_val = 75
         self.time_val = 0.20
         self.paused = False
         self.force_my_turn = False
+        self.force_restart = False
         self.running = True
-        self.ui_queue = queue.Queue()
+        self.ui_queue = queue.Queue(maxsize=8)
 
         shell = tk.Frame(self.root, bg=BG_DARK)
         shell.pack(fill="both", expand=True, padx=1, pady=1)
 
-        # Status-reactive 3px top accent bar (Canvas guarantees exact 3px height)
         self.accent_bar = tk.Canvas(shell, bg=CHESS_GOLD, height=3, highlightthickness=0, bd=0)
         self.accent_bar.pack(fill="x", padx=0, pady=0)
 
-        # Draggable Grandmaster header (2-row brand lockup so buttons never collide)
+        # Draggable Grandmaster header
         header = tk.Frame(shell, bg=BG_DARK, cursor="fleur")
         header.pack(fill="x", padx=12, pady=(10, 8))
         header.bind("<ButtonPress-1>", self._start_drag)
         header.bind("<B1-Motion>", self._on_drag)
 
         brand_box = tk.Frame(header, bg=BG_DARK)
-        brand_box.pack(side="left", padx=(0, 16))
+        brand_box.pack(side="left", padx=(0, 14))
         brand_box.bind("<ButtonPress-1>", self._start_drag)
         brand_box.bind("<B1-Motion>", self._on_drag)
 
@@ -627,27 +688,32 @@ class VisualHintApp:
         sub_lbl.bind("<ButtonPress-1>", self._start_drag)
         sub_lbl.bind("<B1-Motion>", self._on_drag)
 
-        close_btn = tk.Button(
+        tk.Button(
             header, text="✕", command=self.on_close,
             bg=BG_ELEVATED, fg=TEXT_MUTED, activebackground=CHESS_CRIMSON, activeforeground="white",
             relief="flat", bd=0, font=("Segoe UI", 8, "bold"), padx=8, pady=4, cursor="hand2"
-        )
-        close_btn.pack(side="right")
+        ).pack(side="right")
+
+        tk.Button(
+            header, text="↻", command=self.trigger_restart,
+            bg=BG_ELEVATED, fg=TEXT_MUTED, activebackground=BORDER_SUBTLE, activeforeground="white",
+            relief="flat", bd=0, font=("Segoe UI", 8, "bold"), padx=8, pady=4, cursor="hand2"
+        ).pack(side="right", padx=(0, 5))
 
         self.pause_btn = tk.Button(
             header, text="PAUSE", command=self.toggle_pause,
             bg=BG_ELEVATED, fg=TEXT_PRIMARY, activebackground=BORDER_SUBTLE, activeforeground="white",
             relief="flat", bd=0, font=("Segoe UI", 8, "bold"), padx=10, pady=4, cursor="hand2"
         )
-        self.pause_btn.pack(side="right", padx=(0, 6))
+        self.pause_btn.pack(side="right", padx=(0, 5))
 
         tk.Button(
             header, text="MY TURN", command=self.trigger_my_turn,
             bg=CHESS_GREEN, fg="white", activebackground=CHESS_GREEN_HOVER, activeforeground="white",
             relief="flat", bd=0, font=("Segoe UI", 8, "bold"), padx=10, pady=4, cursor="hand2"
-        ).pack(side="right", padx=(0, 6))
+        ).pack(side="right", padx=(0, 5))
 
-        # Perspective selector card (symmetric margins + unified segmented pill)
+        # Perspective selector card
         card1 = tk.Frame(shell, bg=BG_CARD, highlightbackground=BORDER_SUBTLE, highlightthickness=1)
         card1.pack(fill="x", padx=12, pady=(0, 8))
 
@@ -670,7 +736,7 @@ class VisualHintApp:
             self.side_buttons[mode] = btn
         self._refresh_side_buttons()
 
-        # Engine Tuning Card (custom modern sliders)
+        # Engine Tuning Card
         card2 = tk.Frame(shell, bg=BG_CARD, highlightbackground=BORDER_SUBTLE, highlightthickness=1)
         card2.pack(fill="x", padx=12, pady=(0, 8))
 
@@ -714,7 +780,6 @@ class VisualHintApp:
         )
         self.eval_lbl.pack(side="right")
 
-        # High-contrast White/Black Eval Bar with 50% midpoint tick
         self.eval_bar = tk.Canvas(
             footer, height=8, bg="#0d0c0a",
             highlightbackground=BORDER_SUBTLE, highlightthickness=1
@@ -723,32 +788,58 @@ class VisualHintApp:
         self.eval_fill = self.eval_bar.create_rectangle(0, 0, 190, 8, fill=TEXT_PRIMARY, width=0)
         self.eval_mid = self.eval_bar.create_line(190, 0, 190, 8, fill="#161512", width=2)
 
-        # Fit exact window size cleanly
         self.root.update_idletasks()
-        req_w = max(410, self.root.winfo_reqwidth())
+        req_w = max(420, self.root.winfo_reqwidth())
         req_h = self.root.winfo_reqheight()
         self.root.geometry(f"{req_w}x{req_h}+24+24")
         self.root.update_idletasks()
 
-        self.screen_w = self.root.winfo_screenwidth()
-        self.screen_h = self.root.winfo_screenheight()
-        self.overlay = None if preview_mode else LayeredOverlay(self.screen_w, self.screen_h)
+        # Keyboard shortcuts
+        self.root.bind("<space>", lambda _e: self.toggle_pause())
+        self.root.bind("<m>", lambda _e: self.trigger_my_turn())
+        self.root.bind("<M>", lambda _e: self.trigger_my_turn())
+        self.root.bind("<r>", lambda _e: self.trigger_restart())
+        self.root.bind("<R>", lambda _e: self.trigger_restart())
+        self.root.bind("<Escape>", lambda _e: self.on_close())
+
+        # Virtual screen bounds (supports multi-monitor & negative coordinates)
+        self.vx = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
+        self.vy = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)
+        self.vw = user32.GetSystemMetrics(SM_CXVIRTUALSCREEN) or self.root.winfo_screenwidth()
+        self.vh = user32.GetSystemMetrics(SM_CYVIRTUALSCREEN) or self.root.winfo_screenheight()
+
+        self.overlay = None if preview_mode else LayeredOverlay(self.vx, self.vy, self.vw, self.vh)
         self.last_drawn_key = None
+        self.engine_ref = None
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         if not preview_mode:
+            atexit.register(self._cleanup_engine)
             threading.Thread(target=self.worker, daemon=True).start()
             self.poll_ui()
 
+    def _cleanup_engine(self):
+        eng = self.engine_ref
+        if eng is not None:
+            try:
+                eng.quit()
+            except Exception:
+                pass
+            self.engine_ref = None
+
     def _on_sac_slide(self, v: float):
-        self.sac_val = int(round(v))
-        txt, col = sac_mode_label(self.sac_val)
+        val = int(round(v))
+        with self.state_lock:
+            self.sac_val = val
+        txt, col = sac_mode_label(val)
         self.sac_val_lbl.config(text=txt, fg=col)
         self.sac_slider.set_fill_color(col)
 
     def _on_time_slide(self, v: float):
-        self.time_val = float(v)
-        self.time_val_lbl.config(text=f"{self.time_val:.2f}s")
+        val = float(v)
+        with self.state_lock:
+            self.time_val = val
+        self.time_val_lbl.config(text=f"{val:.2f}s")
 
     def _update_eval_bar(self, wp_frac: float):
         w = max(1, self.eval_bar.winfo_width())
@@ -771,11 +862,13 @@ class VisualHintApp:
         self.root.geometry(f"+{x}+{y}")
 
     def _set_side(self, mode: str):
-        self.side_var.set(mode)
+        with self.state_lock:
+            self.side_mode = mode
         self._refresh_side_buttons()
 
     def _refresh_side_buttons(self):
-        cur = self.side_var.get()
+        with self.state_lock:
+            cur = self.side_mode
         for mode, btn in self.side_buttons.items():
             if mode == cur:
                 btn.config(bg=CHESS_GOLD, fg="#161512")
@@ -783,167 +876,290 @@ class VisualHintApp:
                 btn.config(bg=BG_TRACK, fg=TEXT_MUTED)
 
     def toggle_pause(self):
-        self.paused = not self.paused
+        with self.state_lock:
+            self.paused = not self.paused
+            paused_now = self.paused
         self.pause_btn.config(
-            text="RESUME" if self.paused else "PAUSE",
-            bg=CHESS_CRIMSON if self.paused else BG_ELEVATED
+            text="RESUME" if paused_now else "PAUSE",
+            bg=CHESS_CRIMSON if paused_now else BG_ELEVATED
         )
-        if self.paused:
+        if paused_now:
             if self.overlay:
                 self.overlay.clear()
             self.last_drawn_key = None
             self.accent_bar.config(bg=CHESS_CRIMSON)
             self.status_dot.config(fg=CHESS_CRIMSON)
-            self.status_lbl.config(text="Paused", fg=TEXT_MUTED)
+            self.status_lbl.config(text="Paused (Space to resume)", fg=TEXT_MUTED)
 
     def trigger_my_turn(self):
-        self.force_my_turn = True
+        with self.state_lock:
+            self.force_my_turn = True
+
+    def trigger_restart(self):
+        with self.state_lock:
+            self.force_restart = True
 
     def on_close(self):
         self.running = False
+        self._cleanup_engine()
         if self.overlay:
             self.overlay.destroy()
         self.root.destroy()
 
+    def _push_ui(self, item):
+        try:
+            self.ui_queue.put_nowait(item)
+        except queue.Full:
+            try:
+                self.ui_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.ui_queue.put_nowait(item)
+            except queue.Full:
+                pass
+
+    def _spawn_engine(self, sac_val: int):
+        eng = chess.engine.SimpleEngine.popen_uci(ENGINE_PATH)
+        for opt_name, opt_val in (
+            ("Hash", 128),
+            ("Threads", 4),
+            ("SyzygyPath", SYZYGY_PATH),
+            ("SacrificeLevel", sac_val),
+        ):
+            try:
+                eng.configure({opt_name: opt_val})
+            except Exception as e:
+                logging.warning("UCI configure %s=%s skipped: %s", opt_name, opt_val, e)
+        self.engine_ref = eng
+        return eng
+
     def worker(self):
-        sess = ort.InferenceSession(MODEL_PATH, providers=["CPUExecutionProvider"])
-        engine = chess.engine.SimpleEngine.popen_uci(ENGINE_PATH)
-        engine.configure({
-            "Hash": 128,
-            "Threads": 4,
-            "SyzygyPath": SYZYGY_PATH,
-            "SacrificeLevel": self.sac_val,
-        })
+        try:
+            sess = ort.InferenceSession(MODEL_PATH, providers=["CPUExecutionProvider"])
+        except Exception as e:
+            logging.exception("Failed to load ONNX model: %s", e)
+            self._push_ui(("fatal", f"ONNX load error: {e}", None, "", "", 0.5, False, 0))
+            return
+
+        with self.state_lock:
+            last_sac = self.sac_val
+
+        try:
+            engine = self._spawn_engine(last_sac)
+        except Exception as e:
+            logging.exception("Failed to start engine: %s", e)
+            self._push_ui(("fatal", f"Engine start error: {e}", None, "", "", 0.5, False, 0))
+            return
 
         stable_board_fen = None
+        board_state: chess.Board | None = None
         pending_board_fen = None
         pending_count = 0
         current_turn = chess.WHITE
+        last_flipped: bool | None = None
 
         last_analyzed_key = None
-        last_sac = self.sac_val
+        last_rendered_key = None
         last_move = None
         last_san = ""
         last_eval = ""
         last_wp = 0.5
         last_sharp = False
         last_eval_sign = 0
-
-        with mss.mss() as sct:
-            mon = sct.monitors[1]
-            while self.running:
-                if self.paused:
-                    time.sleep(0.25)
-                    continue
-
-                cur_sac = self.sac_val
-                if cur_sac != last_sac:
-                    engine.configure({"SacrificeLevel": cur_sac})
-                    last_sac = cur_sac
-                    last_analyzed_key = None
-
-                raw = sct.grab(mon)
-                img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-                bbox, board_fen, flipped = detect_board_grid(sess, img, self.side_var.get())
-
-                if bbox is None:
-                    self.ui_queue.put(("no_board", None, None, "", None, "", 0.5, False, 0))
-                    time.sleep(0.4)
-                    continue
-
-                if board_fen is None:
-                    self.ui_queue.put(("bad_fen", bbox, None, "", None, "", 0.5, False, 0))
-                    time.sleep(0.3)
-                    continue
-
-                if board_fen != stable_board_fen:
-                    if board_fen == pending_board_fen:
-                        pending_count += 1
-                    else:
-                        pending_board_fen = board_fen
-                        pending_count = 1
-
-                    if pending_count < 2 and stable_board_fen is not None:
-                        time.sleep(0.15)
-                        continue
-
-                    inferred = infer_next_turn(stable_board_fen, board_fen, current_turn)
-                    if inferred is not None:
-                        current_turn = inferred
-                    elif board_fen == START_BOARD_FEN:
-                        current_turn = chess.WHITE
-                    else:
-                        current_turn = chess.BLACK if flipped else chess.WHITE
-
-                    stable_board_fen = board_fen
-                    pending_board_fen = None
-                    pending_count = 0
-                    last_move = None
-
-                my_color = chess.BLACK if flipped else chess.WHITE
-                if self.force_my_turn:
-                    current_turn = my_color
-                    self.force_my_turn = False
-                    last_analyzed_key = None
-
-                if current_turn != my_color:
-                    self.ui_queue.put(("opp_turn", bbox, None, "", flipped, "", 0.5, False, 0))
-                    time.sleep(0.25)
-                    continue
-
-                key = (stable_board_fen, current_turn, cur_sac)
-                if key != last_analyzed_key:
-                    try:
-                        board = chess.Board()
-                        board.set_board_fen(stable_board_fen)
-                        board.turn = current_turn
-                        board.set_castling_fen(infer_castling(board))
-                        if board.is_valid():
-                            think_s = max(0.01, self.time_val)
-                            info = engine.analyse(board, chess.engine.Limit(time=think_s))
-                            pv = info.get("pv", [])
-                            if pv:
-                                last_move = pv[0]
-                                last_san = board.san(last_move)
-                                last_sharp = board.is_capture(last_move) or board.gives_check(last_move) or cur_sac >= 60
-                                sc_white = info["score"].white()
-                                sc_pov = info["score"].pov(board.turn)
-                                if sc_pov.is_mate():
-                                    m = sc_pov.mate() or 0
-                                    last_eval = f"M{m}"
-                                    last_eval_sign = 1 if m > 0 else -1
-                                    last_wp = 0.95 if (sc_white.mate() or 0) > 0 else 0.05
-                                else:
-                                    cp_pov = sc_pov.score() or 0
-                                    cp_w = sc_white.score() or 0
-                                    last_eval = f"{cp_pov / 100.0:+.2f}"
-                                    last_eval_sign = 1 if cp_pov > 40 else (-1 if cp_pov < -40 else 0)
-                                    last_wp = 1.0 / (1.0 + math.exp(-0.004 * cp_w))
-                                last_analyzed_key = key
-                            else:
-                                last_move = None
-                        else:
-                            last_move = None
-                    except Exception:
-                        last_move = None
-
-                if last_move is not None:
-                    self.ui_queue.put(("arrow", bbox, last_move, last_san, flipped, last_eval, last_wp, last_sharp, last_eval_sign))
-                else:
-                    self.ui_queue.put(("bad_fen", bbox, None, "", None, "", 0.5, False, 0))
-
-                time.sleep(0.2)
+        last_img = None
 
         try:
-            engine.quit()
-        except Exception:
-            pass
+            with mss.mss() as sct:
+                mon = sct.monitors[0]  # full virtual desktop across all monitors
+                while self.running:
+                    with self.state_lock:
+                        paused_now = self.paused
+                        cur_sac = self.sac_val
+                        cur_time = self.time_val
+                        cur_side = self.side_mode
+                        do_restart = self.force_restart
+                        if do_restart:
+                            self.force_restart = False
+
+                    if paused_now:
+                        time.sleep(0.2)
+                        continue
+
+                    if do_restart:
+                        self._cleanup_engine()
+                        try:
+                            engine = self._spawn_engine(cur_sac)
+                            last_sac = cur_sac
+                            last_analyzed_key = None
+                            last_rendered_key = None
+                            board_state = None
+                            stable_board_fen = None
+                            logging.info("Engine manually restarted.")
+                        except Exception as e:
+                            logging.exception("Manual restart failed: %s", e)
+                            time.sleep(0.5)
+                            continue
+
+                    if cur_sac != last_sac:
+                        try:
+                            engine.configure({"SacrificeLevel": cur_sac})
+                            last_sac = cur_sac
+                            last_analyzed_key = None
+                        except Exception as e:
+                            logging.warning("Configure SacrificeLevel failed (%s), respawning engine", e)
+                            self._cleanup_engine()
+                            engine = self._spawn_engine(cur_sac)
+                            last_sac = cur_sac
+                            last_analyzed_key = None
+
+                    try:
+                        raw = sct.grab(mon)
+                        img = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
+                        bbox, board_fen, flipped = detect_board_grid(sess, img, cur_side, last_flipped)
+                    except Exception as e:
+                        logging.warning("Screen grab / ONNX error (retrying): %s", e)
+                        time.sleep(0.3)
+                        continue
+
+                    if bbox is None:
+                        self._push_ui(("no_board", None, None, "", "", 0.5, False, 0))
+                        time.sleep(0.35)
+                        continue
+
+                    if flipped is not None:
+                        last_flipped = flipped
+
+                    if board_fen is None:
+                        self._push_ui(("bad_fen", None, None, "", "", 0.5, False, 0))
+                        time.sleep(0.2)
+                        continue
+
+                    if board_fen != stable_board_fen:
+                        if board_fen == pending_board_fen:
+                            pending_count += 1
+                        else:
+                            pending_board_fen = board_fen
+                            pending_count = 1
+
+                        if pending_count < 2 and stable_board_fen is not None:
+                            time.sleep(0.12)
+                            continue
+
+                        next_b = advance_board_state(board_state, board_fen)
+                        if next_b is not None:
+                            board_state = next_b
+                            current_turn = board_state.turn
+                        else:
+                            b = chess.Board()
+                            b.set_board_fen(board_fen)
+                            b.turn = chess.WHITE if board_fen == START_BOARD_FEN else (chess.BLACK if flipped else chess.WHITE)
+                            b.set_castling_fen(infer_castling(b))
+                            board_state = b
+                            current_turn = b.turn
+
+                        stable_board_fen = board_fen
+                        pending_board_fen = None
+                        pending_count = 0
+                        last_move = None
+
+                    my_color = chess.BLACK if flipped else chess.WHITE
+                    with self.state_lock:
+                        do_my_turn = self.force_my_turn
+                        if do_my_turn:
+                            self.force_my_turn = False
+
+                    if do_my_turn:
+                        current_turn = my_color
+                        if board_state is not None:
+                            board_state.turn = my_color
+                        last_analyzed_key = None
+
+                    if current_turn != my_color:
+                        self._push_ui(("opp_turn", None, None, "", "", 0.5, False, 0))
+                        time.sleep(0.2)
+                        continue
+
+                    key = (stable_board_fen, current_turn, cur_sac)
+                    if key != last_analyzed_key:
+                        try:
+                            board = board_state.copy(stack=False) if board_state is not None else chess.Board()
+                            board.set_board_fen(stable_board_fen)
+                            board.turn = current_turn
+                            if not board.is_valid():
+                                board.set_castling_fen(infer_castling(board))
+                            if board.is_valid():
+                                think_s = max(0.02, cur_time)
+                                info = engine.analyse(board, chess.engine.Limit(time=think_s))
+                                pv = info.get("pv", [])
+                                if not pv:
+                                    # Fallback if ultra-short time returned no PV
+                                    info = engine.analyse(board, chess.engine.Limit(depth=3))
+                                    pv = info.get("pv", [])
+                                if pv:
+                                    last_move = pv[0]
+                                    last_san = board.san(last_move)
+                                    last_sharp = board.is_capture(last_move) or board.gives_check(last_move) or cur_sac >= 60
+                                    sc_white = info["score"].white()
+                                    sc_pov = info["score"].pov(board.turn)
+                                    if sc_pov.is_mate():
+                                        m = sc_pov.mate() or 0
+                                        last_eval = f"M{m}"
+                                        last_eval_sign = 1 if m > 0 else -1
+                                        last_wp = 0.95 if (sc_white.mate() or 0) > 0 else 0.05
+                                    else:
+                                        cp_pov = sc_pov.score() or 0
+                                        cp_w = sc_white.score() or 0
+                                        last_eval = f"{cp_pov / 100.0:+.2f}"
+                                        last_eval_sign = 1 if cp_pov > 40 else (-1 if cp_pov < -40 else 0)
+                                        last_wp = 1.0 / (1.0 + math.exp(-0.004 * cp_w))
+                                    last_analyzed_key = key
+                                else:
+                                    last_move = None
+                            else:
+                                last_move = None
+                        except (chess.engine.EngineTerminatedError, BrokenPipeError, EOFError) as e:
+                            logging.warning("Engine terminated (%s), respawning...", e)
+                            self._cleanup_engine()
+                            try:
+                                engine = self._spawn_engine(cur_sac)
+                            except Exception as re_err:
+                                logging.exception("Respawn failed: %s", re_err)
+                            last_move = None
+                        except Exception as e:
+                            logging.warning("Analysis error: %s", e)
+                            last_move = None
+
+                    if last_move is not None:
+                        render_key = (tuple(round(x, 1) for x in bbox), last_move.uci(), flipped, last_eval, last_sharp)
+                        if render_key != last_rendered_key:
+                            last_img = draw_chess_arrow_overlay(
+                                self.vw, self.vh, bbox, last_move, last_san, flipped, last_eval, last_sharp
+                            )
+                            last_rendered_key = render_key
+                        self._push_ui(("arrow", last_img, render_key, last_san, last_eval, last_wp, last_sharp, last_eval_sign))
+                    else:
+                        self._push_ui(("bad_fen", None, None, "", "", 0.5, False, 0))
+
+                    time.sleep(0.18)
+        except Exception as e:
+            logging.exception("Fatal worker crash: %s", e)
+            self._push_ui(("fatal", f"Worker error (see log): {e}", None, "", "", 0.5, False, 0))
+        finally:
+            self._cleanup_engine()
 
     def poll_ui(self):
         try:
             while True:
-                kind, bbox, mv, san, flipped, ev, wp, sharp, sign = self.ui_queue.get_nowait()
-                if self.paused:
+                kind, payload, rkey, san, ev, wp, sharp, sign = self.ui_queue.get_nowait()
+                if kind == "fatal":
+                    self.accent_bar.config(bg=CHESS_CRIMSON)
+                    self.status_dot.config(fg=CHESS_CRIMSON)
+                    self.status_lbl.config(text=str(payload)[:48], fg=CHESS_CRIMSON)
+                    continue
+                with self.state_lock:
+                    paused_now = self.paused
+                if paused_now:
                     continue
                 if kind == "no_board":
                     if self.last_drawn_key != "none":
@@ -968,11 +1184,9 @@ class VisualHintApp:
                     self.status_dot.config(fg=CHESS_GOLD)
                     self.status_lbl.config(text="Opponent's turn...", fg=TEXT_MUTED)
                 elif kind == "arrow":
-                    draw_key = (tuple(round(x, 1) for x in bbox), mv.uci(), flipped, ev, sharp)
-                    if draw_key != self.last_drawn_key:
-                        img = draw_chess_arrow_overlay(self.screen_w, self.screen_h, bbox, mv, san, flipped, ev, sharp)
-                        self.overlay.update(img)
-                        self.last_drawn_key = draw_key
+                    if rkey != self.last_drawn_key and payload is not None:
+                        self.overlay.update(payload)
+                        self.last_drawn_key = rkey
                     accent = CHESS_TEAL if sharp else CHESS_GREEN
                     self.accent_bar.config(bg=accent)
                     self.status_dot.config(fg=accent)
@@ -985,7 +1199,7 @@ class VisualHintApp:
             pass
 
         if self.running:
-            self.root.after(60, self.poll_ui)
+            self.root.after(50, self.poll_ui)
 
 
 if __name__ == "__main__":

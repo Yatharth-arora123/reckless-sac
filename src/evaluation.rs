@@ -16,7 +16,7 @@ pub fn correct_eval(td: &ThreadData, raw_eval: i32, correction_value: i32) -> i3
 
     eval += correction_value;
 
-    let sac_level = td.shared.sacrifice_level.load(Ordering::Relaxed);
+    let sac_level = td.shared.sacrifice_level.load(Ordering::Acquire).clamp(0, 100);
     if sac_level > 0 {
         let opp_king = td.board.king_square(!stm);
         let our_king = td.board.king_square(stm);
