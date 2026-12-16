@@ -149,8 +149,8 @@ fn spawn_listener(shared: Arc<SharedContext>) -> std::sync::mpsc::Receiver<Strin
 }
 
 fn uci() {
-    println!("id name Reckless {}", env!("ENGINE_VERSION"));
-    println!("id author Arseniy Surkov, Shahin M. Shahin, and Styx");
+    println!("id name Reckless-Sac {}", env!("ENGINE_VERSION"));
+    println!("id author Arseniy Surkov, Shahin M. Shahin, and Styx (Sacrificial Mod)");
     println!("option name Hash type spin default {DEFAULT_TT_SIZE} min 1 max 262144");
     println!("option name Threads type spin default 1 min 1 max {}", ThreadPool::available_threads());
     println!("option name MoveOverhead type spin default 100 min 0 max 2000");
@@ -158,6 +158,7 @@ fn uci() {
     println!("option name Clear Hash type button");
     println!("option name UCI_Chess960 type check default false");
     println!("option name MultiPV type spin default 1 min 1 max {MAX_MOVES}");
+    println!("option name SacrificeLevel type spin default 100 min 0 max 100");
 
     #[cfg(feature = "syzygy")]
     println!("option name SyzygyPath type string default");
@@ -331,6 +332,11 @@ fn set_option(threads: &mut ThreadPool, settings: &mut Settings, shared: &Arc<Sh
         ["name", "MultiPV", "value", v] => {
             settings.multi_pv = v.parse().unwrap_or_default();
             println!("info string set MultiPV to {v}");
+        }
+        ["name", "SacrificeLevel", "value", v] => {
+            let level = v.parse::<i32>().unwrap_or(100).clamp(0, 100);
+            shared.sacrifice_level.store(level, std::sync::atomic::Ordering::Relaxed);
+            println!("info string set SacrificeLevel to {level}");
         }
         #[cfg(feature = "spsa")]
         ["name", name, "value", v] => {
