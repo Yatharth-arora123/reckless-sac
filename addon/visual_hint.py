@@ -11,7 +11,7 @@ import chess.engine
 import mss
 import numpy as np
 import onnxruntime as ort
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, ImageTk
 
 MODEL_PATH = r"D:\Chess\tools\ChessPilot\chess_detection.onnx"
 ENGINE_PATH = r"D:\Chess\reckless-sac.exe"
@@ -24,19 +24,20 @@ CLASS_TO_FEN = {
     6: "P", 7: "R", 8: "N", 9: "B", 10: "Q", 11: "K",
 }
 
-# BMW M-Performance Palette
-BG_DARK = "#0b0d12"
-BG_CARD = "#131722"
-BG_ELEVATED = "#1c2230"
-BORDER_SUBTLE = "#262e40"
-TEXT_PRIMARY = "#f3f6fc"
-TEXT_MUTED = "#8c98b0"
-BMW_BLUE = "#1c69d4"
-BMW_DARK_BLUE = "#0a3678"
-BMW_M_RED = "#e1251b"
-BMW_CYAN = "#38bdf8"
-STATUS_GREEN = "#34d399"
-STATUS_AMBER = "#fbbf24"
+# Lichess-inspired Grandmaster Obsidian & Warm Gold Palette
+BG_DARK = "#161512"
+BG_CARD = "#21201d"
+BG_ELEVATED = "#2b2925"
+BG_TRACK = "#13120f"
+BORDER_SUBTLE = "#3a3731"
+TEXT_PRIMARY = "#f0ede6"
+TEXT_MUTED = "#9e998e"
+CHESS_GREEN = "#629924"
+CHESS_GREEN_HOVER = "#4e7a1c"
+CHESS_GOLD = "#d9a441"
+CHESS_TEAL = "#1baca6"
+CHESS_CRIMSON = "#dc4c3e"
+CHESS_AMBER = "#e09f3e"
 
 try:
     ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -50,6 +51,7 @@ except Exception:
 # --- Win32 per-pixel alpha layered window helpers ---
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
+dwmapi = ctypes.windll.dwmapi
 
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
@@ -170,16 +172,17 @@ def draw_chess_arrow_overlay(
     screen_h: int,
     bbox: tuple[float, float, float, float],
     mv: chess.Move,
+    san_text: str,
     flipped: bool,
     eval_text: str,
     is_sac_or_sharp: bool,
 ) -> Image.Image:
-    """Render a 3x supersampled anti-aliased BMW M-Performance style arrow."""
+    """Render a 3x supersampled anti-aliased Grandmaster Chess style arrow + HUD pill."""
     bx1, by1, bx2, by2 = bbox
     bw = (bx2 - bx1) / 8.0
     bh = (by2 - by1) / 8.0
 
-    pad = int(max(44, bw * 0.6))
+    pad = int(max(48, bw * 0.65))
     rx1 = max(0, int(bx1) - pad)
     ry1 = max(0, int(by1) - pad)
     rx2 = min(screen_w, int(bx2) + pad)
@@ -204,19 +207,32 @@ def draw_chess_arrow_overlay(
     fx, fy = (fx1 + fx2) / 2.0, (fy1 + fy2) / 2.0
     tx, ty = (tx1 + tx2) / 2.0, (ty1 + ty2) / 2.0
 
-    # BMW M-Red for sharp/sacrificial moves, BMW M-Blue for positional moves
     if is_sac_or_sharp:
-        arrow_rgba = (225, 37, 27, 195)
-        sq_from_rgba = (28, 105, 212, 48)
-        sq_to_rgba = (225, 37, 27, 68)
+        arrow_rgba = (27, 172, 166, 205)
+        arrow_outline = (14, 13, 10, 140)
+        sq_from_rgba = (217, 164, 65, 90)
+        sq_from_ring = (217, 164, 65, 195)
+        sq_to_rgba = (27, 172, 166, 52)
+        sq_to_ring = (27, 172, 166, 215)
+        pill_accent = (27, 172, 166, 235)
+        badge_bg = (15, 118, 110, 255)
+        badge_txt = "!!"
     else:
-        arrow_rgba = (28, 105, 212, 195)
-        sq_from_rgba = (28, 105, 212, 45)
-        sq_to_rgba = (56, 189, 248, 65)
+        arrow_rgba = (98, 153, 36, 200)
+        arrow_outline = (14, 13, 10, 135)
+        sq_from_rgba = (217, 164, 65, 80)
+        sq_from_ring = (217, 164, 65, 175)
+        sq_to_rgba = (98, 153, 36, 60)
+        sq_to_ring = (98, 153, 36, 215)
+        pill_accent = (98, 153, 36, 235)
+        badge_bg = (78, 122, 28, 255)
+        badge_txt = "★"
 
-    d.rectangle([fx1, fy1, fx2, fy2], fill=sq_from_rgba)
-    d.rectangle([tx1, ty1, tx2, ty2], fill=sq_to_rgba)
+    # Crisp square highlights + subtle inner border
+    d.rectangle([fx1, fy1, fx2, fy2], fill=sq_from_rgba, outline=sq_from_ring, width=2 * ss)
+    d.rectangle([tx1, ty1, tx2, ty2], fill=sq_to_rgba, outline=sq_to_ring, width=2 * ss)
 
+    # Smooth vector arrow with exterior-only dark halo (never muddies translucent arrow fill)
     dx, dy = tx - fx, ty - fy
     dist = math.hypot(dx, dy)
     if dist > 1.0:
@@ -225,58 +241,125 @@ def draw_chess_arrow_overlay(
 
         sw = bw * ss
         shaft_r = sw * 0.095
-        head_w = sw * 0.24
-        head_len = sw * 0.36
+        head_w = sw * 0.215
+        head_len = sw * 0.34
+        notch = sw * 0.045
 
         sx = fx + ux * (sw * 0.12)
         sy = fy + uy * (sw * 0.12)
-        ex = tx - ux * (sw * 0.04)
-        ey = ty - uy * (sw * 0.04)
+        ex = tx + ux * (sw * 0.02)
+        ey = ty + uy * (sw * 0.02)
         bx = ex - ux * head_len
         by = ey - uy * head_len
+        nx = bx + ux * notch
+        ny = by + uy * notch
 
         poly = [
             (sx + px * shaft_r, sy + py * shaft_r),
-            (bx + px * shaft_r, by + py * shaft_r),
+            (nx + px * shaft_r, ny + py * shaft_r),
             (bx + px * head_w,  by + py * head_w),
             (ex,                ey),
             (bx - px * head_w,  by - py * head_w),
-            (bx - px * shaft_r, by - py * shaft_r),
+            (nx - px * shaft_r, ny - py * shaft_r),
             (sx - px * shaft_r, sy - py * shaft_r),
         ]
+
+        halo_sr = shaft_r + 1.6 * ss
+        halo_hw = head_w + 2.2 * ss
+        halo_ex = ex + ux * (2.2 * ss)
+        halo_ey = ey + uy * (2.2 * ss)
+        halo_bx = bx - ux * (1.2 * ss)
+        halo_by = by - uy * (1.2 * ss)
+        halo_nx = nx - ux * (1.5 * ss)
+        halo_ny = ny - uy * (1.5 * ss)
+        halo_poly = [
+            (sx + px * halo_sr, sy + py * halo_sr),
+            (halo_nx + px * halo_sr, halo_ny + py * halo_sr),
+            (halo_bx + px * halo_hw, halo_by + py * halo_hw),
+            (halo_ex, halo_ey),
+            (halo_bx - px * halo_hw, halo_by - py * halo_hw),
+            (halo_nx - px * halo_sr, halo_ny - py * halo_sr),
+            (sx - px * halo_sr, sy - py * halo_sr),
+        ]
+
+        halo_layer = Image.new("RGBA", hi.size, (0, 0, 0, 0))
+        hd = ImageDraw.Draw(halo_layer, "RGBA")
+        hd.polygon(halo_poly, fill=arrow_outline)
+        hd.ellipse([sx - halo_sr, sy - halo_sr, sx + halo_sr, sy + halo_sr], fill=arrow_outline)
+        # Cut out exact arrow interior so halo stays strictly outside
+        hd.polygon(poly, fill=(0, 0, 0, 0))
+        hd.ellipse([sx - shaft_r, sy - shaft_r, sx + shaft_r, sy + shaft_r], fill=(0, 0, 0, 0))
+        hi = Image.alpha_composite(hi, halo_layer)
+        d = ImageDraw.Draw(hi, "RGBA")
+
         d.polygon(poly, fill=arrow_rgba)
         d.ellipse([sx - shaft_r, sy - shaft_r, sx + shaft_r, sy + shaft_r], fill=arrow_rgba)
 
+    # Draw the floating pill container & badge at 3x supersampling for razor-sharp rounded corners
+    try:
+        font_b_1x = ImageFont.truetype("segoeuib.ttf", 13)
+        font_r_1x = ImageFont.truetype("segoeui.ttf", 12)
+    except Exception:
+        font_b_1x = ImageFont.load_default()
+        font_r_1x = font_b_1x
+
+    tmp_draw = ImageDraw.Draw(Image.new("RGBA", (10, 10)))
+    tb_b = tmp_draw.textbbox((0, 0), badge_txt, font=font_b_1x, anchor="mm")
+    tb_m = tmp_draw.textbbox((0, 0), san_text, font=font_b_1x, anchor="ls")
+    tb_e = tmp_draw.textbbox((0, 0), eval_text, font=font_r_1x, anchor="ls")
+
+    bw_pill_1x = max(22, (tb_b[2] - tb_b[0]) + 12)
+    mw_1x = tb_m[2] - tb_m[0]
+    ew_1x = tb_e[2] - tb_e[0]
+    th_1x = max(tb_m[3] - tb_m[1], tb_e[3] - tb_e[1])
+
+    pad_x = 9
+    gap = 8
+    pw_1x = 4 + bw_pill_1x + gap + mw_1x + gap + ew_1x + pad_x
+    ph_1x = th_1x + 14
+
+    px0_1x = int(bx1 - rx1)
+    py0_1x = int(by1 - ry1) - ph_1x - 8
+    if by1 - ph_1x - 8 < 0:
+        py0_1x = int(by1 - ry1) + 8
+
+    # Pill shadow + container + badge in 3x coords
+    px0, py0, pw, ph = px0_1x * ss, py0_1x * ss, pw_1x * ss, ph_1x * ss
+    bw_pill = bw_pill_1x * ss
+    d.rounded_rectangle(
+        [px0 + 2 * ss, py0 + 2 * ss, px0 + pw + 2 * ss, py0 + ph + 2 * ss],
+        radius=8 * ss,
+        fill=(0, 0, 0, 110),
+    )
+    d.rounded_rectangle(
+        [px0, py0, px0 + pw, py0 + ph],
+        radius=7 * ss,
+        fill=(22, 21, 18, 240),
+        outline=pill_accent,
+        width=int(1.5 * ss),
+    )
+    badge_pad = 4 * ss
+    d.rounded_rectangle(
+        [px0 + badge_pad, py0 + badge_pad, px0 + badge_pad + bw_pill, py0 + ph - badge_pad],
+        radius=4 * ss,
+        fill=badge_bg,
+    )
+
+    # Downsample 3x -> 1x with LANCZOS for silky-smooth shapes & pill corners
     lo = hi.resize((rw, rh), Image.LANCZOS)
 
-    # BMW M-Performance HUD pill above board
+    # Draw crisp 1x text centered by true ink bounds on a shared baseline
     d1 = ImageDraw.Draw(lo, "RGBA")
-    try:
-        font = ImageFont.truetype("segoeuib.ttf", 12)
-    except Exception:
-        font = ImageFont.load_default()
+    cy = py0_1x + ph_1x / 2.0
+    badge_cx = px0_1x + 4 + bw_pill_1x / 2.0
+    badge_cy = cy - (tb_b[1] + tb_b[3]) / 2.0
+    d1.text((badge_cx, badge_cy), badge_txt, font=font_b_1x, fill=(255, 255, 255, 255), anchor="mm")
 
-    label = f"M-SPORT  |  {mv.uci().upper()}   {eval_text}"
-    tb = d1.textbbox((0, 0), label, font=font)
-    tw, th = tb[2] - tb[0], tb[3] - tb[1]
-    px0 = int(bx1 - rx1)
-    py0 = max(4, int(by1 - ry1) - th - 16)
-    pw = tw + 26
-    ph = th + 12
-
-    d1.rounded_rectangle(
-        [px0, py0, px0 + pw, py0 + ph],
-        radius=6,
-        fill=(11, 13, 18, 232),
-        outline=(38, 46, 64, 255),
-        width=1,
-    )
-    # Tri-color M stripe on left edge of pill
-    d1.rectangle([px0 + 4, py0 + 4, px0 + 7, py0 + ph - 4], fill=(28, 105, 212, 255))
-    d1.rectangle([px0 + 7, py0 + 4, px0 + 10, py0 + ph - 4], fill=(10, 54, 120, 255))
-    d1.rectangle([px0 + 10, py0 + 4, px0 + 13, py0 + ph - 4], fill=(225, 37, 27, 255))
-
-    d1.text((px0 + 19, py0 + 5), label, font=font, fill=(243, 246, 252, 255))
+    base_y = cy - (tb_m[1] + tb_m[3]) / 2.0
+    san_x = px0_1x + 4 + bw_pill_1x + gap
+    eval_x = san_x + mw_1x + gap
+    d1.text((san_x, base_y), san_text, font=font_b_1x, fill=(240, 237, 230, 255), anchor="ls")
+    d1.text((eval_x, base_y), eval_text, font=font_r_1x, fill=(217, 164, 65, 255), anchor="ls")
 
     full = Image.new("RGBA", (screen_w, screen_h), (0, 0, 0, 0))
     full.paste(lo, (rx1, ry1))
@@ -411,142 +494,272 @@ def infer_next_turn(prev_board_fen: str | None, new_board_fen: str, prev_turn: c
     return None
 
 
+def sac_mode_label(val: int) -> tuple[str, str]:
+    if val == 0:
+        return f"{val}% · PURE", CHESS_GREEN
+    if val < 50:
+        return f"{val}% · SHARP", CHESS_GOLD
+    if val < 85:
+        return f"{val}% · TAL", CHESS_TEAL
+    return f"{val}% · CHAOS", CHESS_CRIMSON
+
+
+class ModernSlider(tk.Canvas):
+    """Smooth custom Canvas slider with rounded track, active fill, and supersampled thumb."""
+
+    _thumb_cache = {}
+
+    def __init__(self, parent, from_: float, to: float, step: float, initial: float, fill_color: str, command):
+        super().__init__(parent, height=22, bg=BG_CARD, highlightthickness=0, cursor="hand2")
+        self.from_ = from_
+        self.to = to
+        self.step = step
+        self.value = initial
+        self.fill_color = fill_color
+        self.command = command
+        self.bind("<Configure>", lambda _e: self._redraw())
+        self.bind("<Button-1>", self._on_mouse)
+        self.bind("<B1-Motion>", self._on_mouse)
+
+    def _get_thumb(self, color: str) -> ImageTk.PhotoImage:
+        if color not in ModernSlider._thumb_cache:
+            sz = 18
+            ss = 4
+            im = Image.new("RGBA", (sz * ss, sz * ss), (0, 0, 0, 0))
+            dr = ImageDraw.Draw(im, "RGBA")
+            c = sz * ss / 2.0
+            r_outer = 6.8 * ss
+            r_inner = 4.4 * ss
+            dr.ellipse([c - r_outer - 1.5 * ss, c - r_outer - 1.5 * ss, c + r_outer + 1.5 * ss, c + r_outer + 1.5 * ss], fill=(0, 0, 0, 95))
+            dr.ellipse([c - r_outer, c - r_outer, c + r_outer, c + r_outer], fill=color)
+            dr.ellipse([c - r_inner, c - r_inner, c + r_inner, c + r_inner], fill=TEXT_PRIMARY)
+            im_lo = im.resize((sz, sz), Image.LANCZOS)
+            ModernSlider._thumb_cache[color] = ImageTk.PhotoImage(im_lo)
+        return ModernSlider._thumb_cache[color]
+
+    def set_fill_color(self, color: str):
+        if color != self.fill_color:
+            self.fill_color = color
+            self._redraw()
+
+    def _on_mouse(self, event):
+        w = max(1, self.winfo_width())
+        pad = 12
+        usable = max(1, w - 2 * pad)
+        frac = max(0.0, min(1.0, (event.x - pad) / usable))
+        raw = self.from_ + frac * (self.to - self.from_)
+        snapped = round((raw - self.from_) / self.step) * self.step + self.from_
+        snapped = max(self.from_, min(self.to, snapped))
+        if abs(snapped - self.value) > 1e-6:
+            self.value = snapped
+            self._redraw()
+            if self.command:
+                self.command(self.value)
+
+    def _redraw(self):
+        self.delete("all")
+        w = max(40, self.winfo_width())
+        h = max(20, self.winfo_height())
+        cy = h / 2.0
+        pad = 12
+        x0, x1 = pad, w - pad
+        frac = (self.value - self.from_) / max(1e-9, (self.to - self.from_))
+        tx = x0 + frac * (x1 - x0)
+
+        tr = 3
+        self.create_line(x0, cy, x1, cy, fill=BG_TRACK, width=tr * 2, capstyle=tk.ROUND)
+        if tx > x0 + 1:
+            self.create_line(x0, cy, tx, cy, fill=self.fill_color, width=tr * 2, capstyle=tk.ROUND)
+
+        thumb = self._get_thumb(self.fill_color)
+        self.create_image(tx, cy, image=thumb)
+
+
 class VisualHintApp:
-    def __init__(self):
+    def __init__(self, preview_mode: bool = False):
+        self.preview_mode = preview_mode
         self.root = tk.Tk()
-        self.root.title("BMW M-Sport // Reckless-Sac")
+        self.root.title("Reckless-Sac // Tactical HUD")
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
-        self.root.geometry("390x235+24+24")
+        self.root.geometry("+24+24")
         self.root.configure(bg=BORDER_SUBTLE)
 
         self.side_var = tk.StringVar(value="White")
-        self.sac_var = tk.IntVar(value=75)
-        self.time_var = tk.DoubleVar(value=0.2)
+        self.sac_val = 75
+        self.time_val = 0.20
         self.paused = False
         self.force_my_turn = False
         self.running = True
         self.ui_queue = queue.Queue()
 
-        # Inner shell with 1px hairline border
         shell = tk.Frame(self.root, bg=BG_DARK)
         shell.pack(fill="both", expand=True, padx=1, pady=1)
 
-        # Signature BMW M-Performance tri-color stripe
-        stripe = tk.Frame(shell, bg=BG_DARK, height=4)
-        stripe.pack(fill="x")
-        stripe.pack_propagate(False)
-        for color in (BMW_BLUE, BMW_DARK_BLUE, BMW_M_RED):
-            tk.Frame(stripe, bg=color).pack(side="left", fill="both", expand=True)
+        # Status-reactive 3px top accent bar (Canvas guarantees exact 3px height)
+        self.accent_bar = tk.Canvas(shell, bg=CHESS_GOLD, height=3, highlightthickness=0, bd=0)
+        self.accent_bar.pack(fill="x", padx=0, pady=0)
 
-        # Draggable iDrive header bar
+        # Draggable Grandmaster header (2-row brand lockup so buttons never collide)
         header = tk.Frame(shell, bg=BG_DARK, cursor="fleur")
-        header.pack(fill="x", padx=14, pady=(10, 8))
+        header.pack(fill="x", padx=12, pady=(10, 8))
         header.bind("<ButtonPress-1>", self._start_drag)
         header.bind("<B1-Motion>", self._on_drag)
 
-        brand = tk.Label(
-            header, text="M  RECKLESS-SAC", fg=TEXT_PRIMARY, bg=BG_DARK,
-            font=("Segoe UI", 11, "bold")
+        brand_box = tk.Frame(header, bg=BG_DARK)
+        brand_box.pack(side="left", padx=(0, 16))
+        brand_box.bind("<ButtonPress-1>", self._start_drag)
+        brand_box.bind("<B1-Motion>", self._on_drag)
+
+        title_lbl = tk.Label(
+            brand_box, text="RECKLESS-SAC", fg=TEXT_PRIMARY, bg=BG_DARK,
+            font=("Segoe UI", 10, "bold")
         )
-        brand.pack(side="left")
-        brand.bind("<ButtonPress-1>", self._start_drag)
-        brand.bind("<B1-Motion>", self._on_drag)
+        title_lbl.pack(anchor="w")
+        title_lbl.bind("<ButtonPress-1>", self._start_drag)
+        title_lbl.bind("<B1-Motion>", self._on_drag)
 
-        tk.Label(
-            header, text="iDRIVE HUD", fg=BMW_CYAN, bg=BG_DARK,
-            font=("Segoe UI", 8, "bold")
-        ).pack(side="left", padx=(8, 0), pady=(2, 0))
+        sub_lbl = tk.Label(
+            brand_box, text="CHESS TACTICAL HUD", fg=CHESS_GOLD, bg=BG_DARK,
+            font=("Segoe UI", 7, "bold")
+        )
+        sub_lbl.pack(anchor="w")
+        sub_lbl.bind("<ButtonPress-1>", self._start_drag)
+        sub_lbl.bind("<B1-Motion>", self._on_drag)
 
-        tk.Button(
+        close_btn = tk.Button(
             header, text="✕", command=self.on_close,
-            bg=BG_DARK, fg=TEXT_MUTED, activebackground=BMW_M_RED, activeforeground="white",
-            relief="flat", bd=0, font=("Segoe UI", 10, "bold"), padx=6, cursor="hand2"
-        ).pack(side="right")
+            bg=BG_ELEVATED, fg=TEXT_MUTED, activebackground=CHESS_CRIMSON, activeforeground="white",
+            relief="flat", bd=0, font=("Segoe UI", 8, "bold"), padx=8, pady=4, cursor="hand2"
+        )
+        close_btn.pack(side="right")
 
         self.pause_btn = tk.Button(
             header, text="PAUSE", command=self.toggle_pause,
             bg=BG_ELEVATED, fg=TEXT_PRIMARY, activebackground=BORDER_SUBTLE, activeforeground="white",
-            relief="flat", bd=0, font=("Segoe UI", 8, "bold"), padx=10, pady=3, cursor="hand2"
+            relief="flat", bd=0, font=("Segoe UI", 8, "bold"), padx=10, pady=4, cursor="hand2"
         )
         self.pause_btn.pack(side="right", padx=(0, 6))
 
         tk.Button(
             header, text="MY TURN", command=self.trigger_my_turn,
-            bg=BMW_BLUE, fg="white", activebackground=BMW_DARK_BLUE, activeforeground="white",
-            relief="flat", bd=0, font=("Segoe UI", 8, "bold"), padx=10, pady=3, cursor="hand2"
+            bg=CHESS_GREEN, fg="white", activebackground=CHESS_GREEN_HOVER, activeforeground="white",
+            relief="flat", bd=0, font=("Segoe UI", 8, "bold"), padx=10, pady=4, cursor="hand2"
         ).pack(side="right", padx=(0, 6))
 
-        # Perspective selector card
+        # Perspective selector card (symmetric margins + unified segmented pill)
         card1 = tk.Frame(shell, bg=BG_CARD, highlightbackground=BORDER_SUBTLE, highlightthickness=1)
-        card1.pack(fill="x", padx=14, pady=(0, 8))
+        card1.pack(fill="x", padx=12, pady=(0, 8))
 
         tk.Label(
-            card1, text="DRIVER SIDE", fg=TEXT_MUTED, bg=BG_CARD,
+            card1, text="PLAYING AS", fg=TEXT_MUTED, bg=BG_CARD,
             font=("Segoe UI", 8, "bold")
-        ).pack(side="left", padx=(10, 8), pady=7)
+        ).pack(side="left", padx=(10, 10), pady=8)
+
+        seg_wrap = tk.Frame(card1, bg=BG_TRACK, highlightbackground=BORDER_SUBTLE, highlightthickness=1)
+        seg_wrap.pack(side="right", padx=(0, 10), pady=6)
 
         self.side_buttons = {}
+        labels = {"White": "WHITE", "Black": "BLACK", "Auto": "AUTO"}
         for mode in ("White", "Black", "Auto"):
             btn = tk.Button(
-                card1, text=mode.upper(), command=lambda m=mode: self._set_side(m),
+                seg_wrap, text=labels[mode], command=lambda m=mode: self._set_side(m),
                 relief="flat", bd=0, font=("Segoe UI", 8, "bold"), padx=12, pady=3, cursor="hand2"
             )
-            btn.pack(side="left", padx=3, pady=5)
+            btn.pack(side="left", padx=2, pady=2)
             self.side_buttons[mode] = btn
         self._refresh_side_buttons()
 
-        # Performance tuning card (SacLevel + Think Time)
+        # Engine Tuning Card (custom modern sliders)
         card2 = tk.Frame(shell, bg=BG_CARD, highlightbackground=BORDER_SUBTLE, highlightthickness=1)
-        card2.pack(fill="x", padx=14, pady=(0, 8))
+        card2.pack(fill="x", padx=12, pady=(0, 8))
 
-        # Row 1: SacLevel
         r1 = tk.Frame(card2, bg=BG_CARD)
-        r1.pack(fill="x", padx=10, pady=(7, 2))
+        r1.pack(fill="x", padx=10, pady=(8, 3))
         tk.Label(r1, text="SACRIFICE", fg=TEXT_MUTED, bg=BG_CARD, font=("Segoe UI", 8, "bold"), width=10, anchor="w").pack(side="left")
-        self.sac_val_lbl = tk.Label(r1, text="75%", fg=BMW_M_RED, bg=BG_CARD, font=("Segoe UI", 9, "bold"), width=5, anchor="e")
+        init_txt, init_col = sac_mode_label(self.sac_val)
+        self.sac_val_lbl = tk.Label(r1, text=init_txt, fg=init_col, bg=BG_CARD, font=("Segoe UI", 8, "bold"), width=12, anchor="e")
         self.sac_val_lbl.pack(side="right")
-        tk.Scale(
-            r1, from_=0, to=100, orient="horizontal", variable=self.sac_var,
-            command=lambda v: self.sac_val_lbl.config(text=f"{int(float(v))}%"),
-            bg=BG_CARD, fg=TEXT_PRIMARY, activebackground=BMW_M_RED,
-            highlightthickness=0, troughcolor=BG_ELEVATED, sliderrelief="flat",
-            showvalue=False, length=210, width=10
-        ).pack(side="left", fill="x", expand=True, padx=6)
+        self.sac_slider = ModernSlider(
+            r1, from_=0, to=100, step=1, initial=self.sac_val, fill_color=init_col, command=self._on_sac_slide
+        )
+        self.sac_slider.pack(side="left", fill="x", expand=True, padx=6)
 
-        # Row 2: Think Time
         r2 = tk.Frame(card2, bg=BG_CARD)
-        r2.pack(fill="x", padx=10, pady=(2, 7))
+        r2.pack(fill="x", padx=10, pady=(3, 8))
         tk.Label(r2, text="THINK TIME", fg=TEXT_MUTED, bg=BG_CARD, font=("Segoe UI", 8, "bold"), width=10, anchor="w").pack(side="left")
-        self.time_val_lbl = tk.Label(r2, text="0.20s", fg=BMW_CYAN, bg=BG_CARD, font=("Segoe UI", 9, "bold"), width=5, anchor="e")
+        self.time_val_lbl = tk.Label(r2, text="0.20s", fg=CHESS_GOLD, bg=BG_CARD, font=("Segoe UI", 8, "bold"), width=12, anchor="e")
         self.time_val_lbl.pack(side="right")
-        tk.Scale(
-            r2, from_=0.02, to=5.0, resolution=0.02, orient="horizontal", variable=self.time_var,
-            command=lambda v: self.time_val_lbl.config(text=f"{float(v):.2f}s"),
-            bg=BG_CARD, fg=TEXT_PRIMARY, activebackground=BMW_BLUE,
-            highlightthickness=0, troughcolor=BG_ELEVATED, sliderrelief="flat",
-            showvalue=False, length=210, width=10
-        ).pack(side="left", fill="x", expand=True, padx=6)
+        self.time_slider = ModernSlider(
+            r2, from_=0.02, to=5.0, step=0.02, initial=self.time_val, fill_color=CHESS_GOLD, command=self._on_time_slide
+        )
+        self.time_slider.pack(side="left", fill="x", expand=True, padx=6)
 
-        # Telemetry status footer
+        # Live Eval Bar + Move Telemetry Card
         footer = tk.Frame(shell, bg=BG_CARD, highlightbackground=BORDER_SUBTLE, highlightthickness=1)
-        footer.pack(fill="x", padx=14, pady=(0, 12))
-        self.status_dot = tk.Label(footer, text="●", fg=STATUS_AMBER, bg=BG_CARD, font=("Segoe UI", 10))
-        self.status_dot.pack(side="left", padx=(10, 4), pady=6)
+        footer.pack(fill="x", padx=12, pady=(0, 12))
+
+        top_f = tk.Frame(footer, bg=BG_CARD)
+        top_f.pack(fill="x", padx=10, pady=(7, 5))
+        self.status_dot = tk.Label(top_f, text="●", fg=CHESS_AMBER, bg=BG_CARD, font=("Segoe UI", 10))
+        self.status_dot.pack(side="left", padx=(0, 6))
         self.status_lbl = tk.Label(
-            footer, text="SCANNING FOR CHESSBOARD...", fg=TEXT_PRIMARY, bg=BG_CARD,
+            top_f, text="Scanning screen for chessboard...", fg=TEXT_MUTED, bg=BG_CARD,
             font=("Segoe UI", 9, "bold"), anchor="w"
         )
-        self.status_lbl.pack(side="left", fill="x", expand=True, padx=(2, 10), pady=6)
+        self.status_lbl.pack(side="left", fill="x", expand=True)
+        self.eval_lbl = tk.Label(
+            top_f, text="0.00", fg=TEXT_PRIMARY, bg=BG_ELEVATED,
+            font=("Consolas", 9, "bold"), padx=8, pady=2
+        )
+        self.eval_lbl.pack(side="right")
+
+        # High-contrast White/Black Eval Bar with 50% midpoint tick
+        self.eval_bar = tk.Canvas(
+            footer, height=8, bg="#0d0c0a",
+            highlightbackground=BORDER_SUBTLE, highlightthickness=1
+        )
+        self.eval_bar.pack(fill="x", padx=10, pady=(0, 8))
+        self.eval_fill = self.eval_bar.create_rectangle(0, 0, 190, 8, fill=TEXT_PRIMARY, width=0)
+        self.eval_mid = self.eval_bar.create_line(190, 0, 190, 8, fill="#161512", width=2)
+
+        # Fit exact window size cleanly
+        self.root.update_idletasks()
+        req_w = max(410, self.root.winfo_reqwidth())
+        req_h = self.root.winfo_reqheight()
+        self.root.geometry(f"{req_w}x{req_h}+24+24")
+        self.root.update_idletasks()
 
         self.screen_w = self.root.winfo_screenwidth()
         self.screen_h = self.root.winfo_screenheight()
-        self.overlay = LayeredOverlay(self.screen_w, self.screen_h)
+        self.overlay = None if preview_mode else LayeredOverlay(self.screen_w, self.screen_h)
         self.last_drawn_key = None
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
-        threading.Thread(target=self.worker, daemon=True).start()
-        self.poll_ui()
+        if not preview_mode:
+            threading.Thread(target=self.worker, daemon=True).start()
+            self.poll_ui()
+
+    def _on_sac_slide(self, v: float):
+        self.sac_val = int(round(v))
+        txt, col = sac_mode_label(self.sac_val)
+        self.sac_val_lbl.config(text=txt, fg=col)
+        self.sac_slider.set_fill_color(col)
+
+    def _on_time_slide(self, v: float):
+        self.time_val = float(v)
+        self.time_val_lbl.config(text=f"{self.time_val:.2f}s")
+
+    def _update_eval_bar(self, wp_frac: float):
+        w = max(1, self.eval_bar.winfo_width())
+        if w <= 1:
+            w = 380
+        fill_w = int(round(w * max(0.05, min(0.95, wp_frac))))
+        mid_x = w // 2
+        self.eval_bar.coords(self.eval_fill, 0, 0, fill_w, 8)
+        tick_col = "#161512" if wp_frac >= 0.5 else CHESS_GOLD
+        self.eval_bar.coords(self.eval_mid, mid_x, 0, mid_x, 8)
+        self.eval_bar.itemconfig(self.eval_mid, fill=tick_col)
 
     def _start_drag(self, event):
         self._drag_x = event.x_root - self.root.winfo_x()
@@ -565,28 +778,31 @@ class VisualHintApp:
         cur = self.side_var.get()
         for mode, btn in self.side_buttons.items():
             if mode == cur:
-                btn.config(bg=BMW_BLUE, fg="white")
+                btn.config(bg=CHESS_GOLD, fg="#161512")
             else:
-                btn.config(bg=BG_ELEVATED, fg=TEXT_MUTED)
+                btn.config(bg=BG_TRACK, fg=TEXT_MUTED)
 
     def toggle_pause(self):
         self.paused = not self.paused
         self.pause_btn.config(
             text="RESUME" if self.paused else "PAUSE",
-            bg=BMW_M_RED if self.paused else BG_ELEVATED
+            bg=CHESS_CRIMSON if self.paused else BG_ELEVATED
         )
         if self.paused:
-            self.overlay.clear()
+            if self.overlay:
+                self.overlay.clear()
             self.last_drawn_key = None
-            self.status_dot.config(fg=BMW_M_RED)
-            self.status_lbl.config(text="STANDBY // PAUSED", fg=TEXT_MUTED)
+            self.accent_bar.config(bg=CHESS_CRIMSON)
+            self.status_dot.config(fg=CHESS_CRIMSON)
+            self.status_lbl.config(text="Paused", fg=TEXT_MUTED)
 
     def trigger_my_turn(self):
         self.force_my_turn = True
 
     def on_close(self):
         self.running = False
-        self.overlay.destroy()
+        if self.overlay:
+            self.overlay.destroy()
         self.root.destroy()
 
     def worker(self):
@@ -596,7 +812,7 @@ class VisualHintApp:
             "Hash": 128,
             "Threads": 4,
             "SyzygyPath": SYZYGY_PATH,
-            "SacrificeLevel": int(self.sac_var.get()),
+            "SacrificeLevel": self.sac_val,
         })
 
         stable_board_fen = None
@@ -605,10 +821,13 @@ class VisualHintApp:
         current_turn = chess.WHITE
 
         last_analyzed_key = None
-        last_sac = int(self.sac_var.get())
+        last_sac = self.sac_val
         last_move = None
+        last_san = ""
         last_eval = ""
+        last_wp = 0.5
         last_sharp = False
+        last_eval_sign = 0
 
         with mss.mss() as sct:
             mon = sct.monitors[1]
@@ -617,7 +836,7 @@ class VisualHintApp:
                     time.sleep(0.25)
                     continue
 
-                cur_sac = int(self.sac_var.get())
+                cur_sac = self.sac_val
                 if cur_sac != last_sac:
                     engine.configure({"SacrificeLevel": cur_sac})
                     last_sac = cur_sac
@@ -628,12 +847,12 @@ class VisualHintApp:
                 bbox, board_fen, flipped = detect_board_grid(sess, img, self.side_var.get())
 
                 if bbox is None:
-                    self.ui_queue.put(("no_board", None, None, None, None, False))
+                    self.ui_queue.put(("no_board", None, None, "", None, "", 0.5, False, 0))
                     time.sleep(0.4)
                     continue
 
                 if board_fen is None:
-                    self.ui_queue.put(("bad_fen", bbox, None, None, None, False))
+                    self.ui_queue.put(("bad_fen", bbox, None, "", None, "", 0.5, False, 0))
                     time.sleep(0.3)
                     continue
 
@@ -668,7 +887,7 @@ class VisualHintApp:
                     last_analyzed_key = None
 
                 if current_turn != my_color:
-                    self.ui_queue.put(("opp_turn", bbox, None, flipped, None, False))
+                    self.ui_queue.put(("opp_turn", bbox, None, "", flipped, "", 0.5, False, 0))
                     time.sleep(0.25)
                     continue
 
@@ -680,14 +899,26 @@ class VisualHintApp:
                         board.turn = current_turn
                         board.set_castling_fen(infer_castling(board))
                         if board.is_valid():
-                            think_s = max(0.01, float(self.time_var.get()))
+                            think_s = max(0.01, self.time_val)
                             info = engine.analyse(board, chess.engine.Limit(time=think_s))
                             pv = info.get("pv", [])
                             if pv:
                                 last_move = pv[0]
+                                last_san = board.san(last_move)
                                 last_sharp = board.is_capture(last_move) or board.gives_check(last_move) or cur_sac >= 60
-                                sc = info["score"].pov(board.turn)
-                                last_eval = f"M{sc.mate()}" if sc.is_mate() else f"{sc.score() / 100.0:+.2f}"
+                                sc_white = info["score"].white()
+                                sc_pov = info["score"].pov(board.turn)
+                                if sc_pov.is_mate():
+                                    m = sc_pov.mate() or 0
+                                    last_eval = f"M{m}"
+                                    last_eval_sign = 1 if m > 0 else -1
+                                    last_wp = 0.95 if (sc_white.mate() or 0) > 0 else 0.05
+                                else:
+                                    cp_pov = sc_pov.score() or 0
+                                    cp_w = sc_white.score() or 0
+                                    last_eval = f"{cp_pov / 100.0:+.2f}"
+                                    last_eval_sign = 1 if cp_pov > 40 else (-1 if cp_pov < -40 else 0)
+                                    last_wp = 1.0 / (1.0 + math.exp(-0.004 * cp_w))
                                 last_analyzed_key = key
                             else:
                                 last_move = None
@@ -697,9 +928,9 @@ class VisualHintApp:
                         last_move = None
 
                 if last_move is not None:
-                    self.ui_queue.put(("arrow", bbox, last_move, flipped, last_eval, last_sharp))
+                    self.ui_queue.put(("arrow", bbox, last_move, last_san, flipped, last_eval, last_wp, last_sharp, last_eval_sign))
                 else:
-                    self.ui_queue.put(("bad_fen", bbox, None, None, None, False))
+                    self.ui_queue.put(("bad_fen", bbox, None, "", None, "", 0.5, False, 0))
 
                 time.sleep(0.2)
 
@@ -711,35 +942,45 @@ class VisualHintApp:
     def poll_ui(self):
         try:
             while True:
-                kind, bbox, mv, flipped, ev, sharp = self.ui_queue.get_nowait()
+                kind, bbox, mv, san, flipped, ev, wp, sharp, sign = self.ui_queue.get_nowait()
                 if self.paused:
                     continue
                 if kind == "no_board":
                     if self.last_drawn_key != "none":
                         self.overlay.clear()
                         self.last_drawn_key = "none"
-                    self.status_dot.config(fg=STATUS_AMBER)
-                    self.status_lbl.config(text="NO CHESSBOARD DETECTED", fg=TEXT_MUTED)
+                    self.accent_bar.config(bg=CHESS_GOLD)
+                    self.status_dot.config(fg=CHESS_AMBER)
+                    self.status_lbl.config(text="No chessboard on screen", fg=TEXT_MUTED)
+                    self.eval_lbl.config(text="--", fg=TEXT_MUTED)
                 elif kind == "bad_fen":
                     if self.last_drawn_key != "none":
                         self.overlay.clear()
                         self.last_drawn_key = "none"
-                    self.status_dot.config(fg=STATUS_AMBER)
-                    self.status_lbl.config(text="ACQUIRING BOARD LOCK...", fg=STATUS_AMBER)
+                    self.accent_bar.config(bg=CHESS_AMBER)
+                    self.status_dot.config(fg=CHESS_AMBER)
+                    self.status_lbl.config(text="Syncing board position...", fg=CHESS_AMBER)
                 elif kind == "opp_turn":
                     if self.last_drawn_key != "none":
                         self.overlay.clear()
                         self.last_drawn_key = "none"
-                    self.status_dot.config(fg=BMW_BLUE)
-                    self.status_lbl.config(text="OPPONENT TURN // STANDBY", fg=TEXT_MUTED)
+                    self.accent_bar.config(bg=CHESS_GOLD)
+                    self.status_dot.config(fg=CHESS_GOLD)
+                    self.status_lbl.config(text="Opponent's turn...", fg=TEXT_MUTED)
                 elif kind == "arrow":
                     draw_key = (tuple(round(x, 1) for x in bbox), mv.uci(), flipped, ev, sharp)
                     if draw_key != self.last_drawn_key:
-                        img = draw_chess_arrow_overlay(self.screen_w, self.screen_h, bbox, mv, flipped, ev, sharp)
+                        img = draw_chess_arrow_overlay(self.screen_w, self.screen_h, bbox, mv, san, flipped, ev, sharp)
                         self.overlay.update(img)
                         self.last_drawn_key = draw_key
-                    self.status_dot.config(fg=BMW_M_RED if sharp else STATUS_GREEN)
-                    self.status_lbl.config(text=f"TARGET: {mv.uci().upper()}   |   EVAL: {ev}", fg=TEXT_PRIMARY)
+                    accent = CHESS_TEAL if sharp else CHESS_GREEN
+                    self.accent_bar.config(bg=accent)
+                    self.status_dot.config(fg=accent)
+                    tag = "!!" if sharp else ""
+                    self.status_lbl.config(text=f"Best: {san}{tag}", fg=TEXT_PRIMARY)
+                    ev_col = CHESS_TEAL if sign > 0 else (CHESS_CRIMSON if sign < 0 else TEXT_MUTED)
+                    self.eval_lbl.config(text=ev, fg=ev_col)
+                    self._update_eval_bar(wp)
         except queue.Empty:
             pass
 
